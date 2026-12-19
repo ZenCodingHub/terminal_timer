@@ -1,0 +1,83 @@
+name: Cleanup
+
+on:
+  schedule:
+  - cron: "55 3 * * *"
+  workflow_dispatch:
+
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    name: Remove expired artifacts and caches
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Delete artifacts older than 3 hours
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        cutoff=$(date -u -d '3 hours ago' +%s)
+
+        for run_id in $(gh api --paginate \
+          "repos/$GITHUB_REPOSITORY/actions/runs?per_page=100" \
+          --jq '.workflow_runs[].id'); do
+
+          artifact_ids=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?per_page=100" \
+            | jq -r --argjson cutoff "$cutoff" '
+                def to_epoch:
+                  capture("^(?<ts>[^.]+)(?:\\.[0-9]+)?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})?$")
+                  | "\(.ts)\(.tz // "Z")"
+                  | fromdateiso8601;
+
+                .artifacts[]?
+                | select(.expired == false)
+                | select((.created_at | to_epoch) < $cutoff)
+                | .id
+              ')
+
+          while IFS= read -r artifact_id; do
+            [ -z "$artifact_id" ] && continue
+
+            echo "Deleting artifact $artifact_id"
+            gh api -X DELETE \
+              "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id"
+          done <<< "$artifact_ids"
+        done
+
+    - name: Delete caches not accessed in 3 hours
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        cache_ids=$(gh api --paginate \
+          "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" \
+          | jq -r '
+              def to_epoch:
+                capture("^(?<ts>[^.]+)(?:\\.[0-9]+)?(?<tz>Z|[+-][0-9]{2}:?[0-9]{2})?$")
+                | "\(.ts)\(.tz // "Z")"
+                | fromdateiso8601;
+
+              .actions_caches[]?
+              | select(
+                  ((.last_accessed_at // .created_at) | to_epoch)
+                  < (now - 10800)
+                )
+              | .id
+            ')
+
+        while IFS= read -r cache_id; do
+          [ -z "$cache_id" ] && continue
+
+          echo "Deleting cache $cache_id"
+          gh api -X DELETE \
+            "repos/$GITHUB_REPOSITORY/actions/caches/$cache_id"
+        done <<< "$cache_ids"
